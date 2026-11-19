@@ -1673,9 +1673,14 @@ def test_mtp_widths_hold_whole_requests(tp, cap):
     assert decode_widths(config, 2) == tuple(
         w for w in (2, 4, 8, 12, 16, 24, 32, 64, 128, 136) if w <= cap
     )
-    assert verify_rows(
-        SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3))
-    ) == 4
+    assert (
+        verify_rows(
+            SimpleNamespace(
+                speculative_config=SimpleNamespace(num_speculative_tokens=3)
+            )
+        )
+        == 4
+    )
     assert decode_widths(config, 3) == (3, 12, 24)
     assert verify_rows(SimpleNamespace(speculative_config=None)) == 1
 
