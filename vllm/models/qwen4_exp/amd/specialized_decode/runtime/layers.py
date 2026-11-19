@@ -52,12 +52,14 @@ from vllm.platforms import current_platform
 TRACE = False
 
 
-def allreduce_codec() -> str:
+def allreduce_codec(tp: int) -> str:
     """The TP exchange's line codec: QuickReduce's INT4 codec when the
     deployment asks QuickReduce for INT4 (or INT3) all-reduces
-    (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION`), else exact bf16 lines."""
+    (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION`), else exact bf16 lines. At TP1
+    the exchange is a round trip through the rank's own mailbox and vLLM
+    runs no all-reduce, so INT4 lines would only lose accuracy: bf16."""
     level = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
-    return "int4" if level in ("INT4", "INT3") else "bf16"
+    return "int4" if tp > 1 and level in ("INT4", "INT3") else "bf16"
 
 
 def _hc_args(hc, prefix: str) -> dict:
@@ -85,13 +87,16 @@ class Launcher:
         # MTP: every step a verify step, a GDN layer two launches (gdn_front,
         # gdn_back) around vLLM's GDN core
         self.verify = verify
+        self.shard = L.shard(tp)
         # zeroed: the MoE's split-unit marks are compared against step tags
         self.scratch = torch.zeros(
-            K.scratch_bytes(max(widths)), dtype=torch.uint8, device=dev
+            K.scratch_bytes(self.shard, max(widths)), dtype=torch.uint8, device=dev
         )
         self.x = torch.empty(max(widths), L.HIDDEN, dtype=torch.bfloat16, device=dev)
         # qsa_front's projections of x: qkv_proj's and index_qk_proj's outputs
-        self.qkv = torch.empty(max(widths), qsa_.QKV, dtype=torch.bfloat16, device=dev)
+        self.qkv = torch.empty(
+            max(widths), self.shard.QKV, dtype=torch.bfloat16, device=dev
+        )
         self.ixqk = torch.empty(max(widths), qsa_.IX, dtype=torch.bfloat16, device=dev)
         # vLLM's skinny GEMMs create their workspace pool on first use, which
         # must not be inside a graph capture; the decode steps no longer run
@@ -114,7 +119,7 @@ class Launcher:
         self.folds = base + 4 * FOLD_BASE
         self.rip = experts_rip(next(ly.mlp for ly in model.layers))
         self.traced = TRACE
-        self.allreduce = allreduce_codec()
+        self.allreduce = allreduce_codec(tp)
         self.trace = torch.zeros(
             len(model.layers) * K.TRACE_WORDS, dtype=torch.int64, device=dev
         )
@@ -371,8 +376,9 @@ def qsa_core(
     and indexer caches; `indexer.Prep`), scores the compressed blocks and
     selects them (the decode top-k's set; a row within the budget takes all
     of its blocks unscored), and `wide.attention` attends their tokens in
-    place (other cache formats run vLLM's whole QSA; other ropes or metadata
-    vLLM's prepare). `verify`: an MTP verify step, which runs vLLM's
+    place (other cache formats, and TP1's two kv heads a rank, run vLLM's
+    whole QSA; other ropes or metadata vLLM's prepare).
+    `verify`: an MTP verify step, which runs vLLM's
     prepare and whose rows attend causally within their request
     (`per_row`)."""
     from vllm.models.qwen4_exp.amd import qsa
